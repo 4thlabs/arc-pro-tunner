@@ -54,7 +54,7 @@ const PRESETS = {
 };
 const CUSTOM_PRESET = 'custom';
 
-const DEFAULT_CAR = { power: 100, brake: 0, preset: 'linear', ...PRESETS.linear };
+const DEFAULT_CAR = { power: 100, brake: 0, paceSpeed: 30, preset: 'linear', ...PRESETS.linear };
 delete DEFAULT_CAR.label;
 
 const STORAGE_KEY = 'arc-tuner/settings/v1';
@@ -72,12 +72,20 @@ const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 /** Power in percent (0..100) to the 6-bit power multiplier (0..63). */
 const percentToMultiplier = (percent) => Math.round((clamp(percent, 0, 100) * TRIGGER_MAX) / 100);
 
-/** 20-byte Command payload: [state, power x6, rumble x6, brake x6, kers mask]. */
+const GHOST_BIT = 0x80;
+
+/**
+ * 20-byte Command payload: [state, power x6, rumble x6, brake x6, kers mask].
+ * A car with pace set runs as a ghost: the powerbase drives it at paceSpeed, without a controller.
+ */
 function encodeCommand(state, cars) {
   const packet = new Uint8Array(PACKET_LENGTH);
   packet[0] = state;
   cars.forEach((car, i) => {
-    packet[1 + i] = percentToMultiplier(car.power) & 0x3f; // bit 6 unknown, bit 7 ghost: kept off
+    // Bits 0-5 power, bit 6 unknown (kept off), bit 7 ghost.
+    packet[1 + i] = car.pace
+      ? GHOST_BIT | percentToMultiplier(car.paceSpeed)
+      : percentToMultiplier(car.power);
     packet[7 + i] = 0; // rumble
     packet[13 + i] = clamp(car.brake, 0, 255);
   });
@@ -225,6 +233,7 @@ function sanitizeCar(raw = {}) {
     ...sanitizeProfile(raw),
     power: Math.round(toNumber(raw.power, DEFAULT_CAR.power, 0, 100)),
     brake: Math.round(toNumber(raw.brake, DEFAULT_CAR.brake, 0, 255)),
+    paceSpeed: Math.round(toNumber(raw.paceSpeed, DEFAULT_CAR.paceSpeed, 0, 100)),
     preset: typeof raw.preset === 'string' ? raw.preset : DEFAULT_CAR.preset,
   };
 }
@@ -455,6 +464,7 @@ class Powerbase extends EventTarget {
 const SLIDER_FORMAT = {
   power: (v) => `${v} %`,
   brake: (v) => String(v),
+  paceSpeed: (v) => `${v} %`,
   deadzone: (v) => String(v),
   start: (v) => `${v} %`,
   max: (v) => `${v} %`,
@@ -478,6 +488,8 @@ class CarCard {
     this.settings = settings;
     this.live = null;
     this.timer = new LapTimer();
+    // Pace car (ghost mode) is never saved: a car must not start on its own at the next connection.
+    this.pace = false;
     this.getUserPresets = getUserPresets;
     this.callbacks = { onCommandChange, onProfileChange };
 
@@ -499,6 +511,7 @@ class CarCard {
       canvas: root.querySelector('canvas'),
       preset: root.querySelector('.preset'),
       send: root.querySelector('.send'),
+      pace: root.querySelector('.pace'),
       deletePreset: root.querySelector('.delete-preset'),
       sliders: [...root.querySelectorAll('input[type="range"]')],
     };
@@ -507,6 +520,7 @@ class CarCard {
     this.#bindSliders();
     this.#bindDrawing();
     this.el.send.addEventListener('click', () => onSend(this));
+    this.el.pace.addEventListener('click', () => this.setPace(!this.pace, true));
     root.querySelector('.copy').addEventListener('click', () => onCopy(this));
     root.querySelector('.reset').addEventListener('click', () => this.resetProfile());
     root.querySelector('.save-preset').addEventListener('click', () => onSavePreset(this));
@@ -518,17 +532,35 @@ class CarCard {
 
   setConnected(connected) {
     this.el.send.disabled = !connected;
+    this.el.pace.disabled = !connected;
+    if (!connected) this.setPace(false);
+  }
+
+  /** Turns the pace car on or off; notify sends the new Command. */
+  setPace(on, notify = false) {
+    if (this.pace === on) return;
+    this.pace = on;
+    this.el.pace.classList.toggle('on', on);
+    this.el.pace.setAttribute('aria-pressed', String(on));
+    this.#renderFlags();
+    if (notify) this.callbacks.onCommandChange(this);
   }
 
   setLive(live) {
     this.live = live;
     const { present } = live;
     this.el.bar.style.width = `${(live.trigger / TRIGGER_MAX) * 100}%`;
-    this.el.flags.textContent = present
+    this.el.version.textContent = present ? `manette v${live.controllerVersion}` : '—';
+    this.#renderFlags();
+    this.draw();
+  }
+
+  #renderFlags() {
+    const live = this.live;
+    const controller = live?.present
       ? `gâchette ${live.trigger}/${TRIGGER_MAX}${live.brake ? ' · FREIN' : ''}${live.lane ? ' · VOIE' : ''}`
       : 'manette absente';
-    this.el.version.textContent = present ? `manette v${live.controllerVersion}` : '—';
-    this.draw();
+    this.el.flags.textContent = this.pace ? `PACE CAR · ${controller}` : controller;
   }
 
   /** Records a pass from a Slot packet. Returns the pass, or null if nothing changed. */
@@ -814,7 +846,10 @@ function main() {
   };
 
   const commandPacket = () =>
-    encodeCommand(trackPowered ? CommandState.RACING : CommandState.NO_POWER, settings);
+    encodeCommand(
+      trackPowered ? CommandState.RACING : CommandState.NO_POWER,
+      cards.map((card) => ({ ...card.settings, pace: card.pace })),
+    );
 
   const sendCommand = () => (powerbase.connected ? powerbase.sendCommand(commandPacket) : Promise.resolve());
 
